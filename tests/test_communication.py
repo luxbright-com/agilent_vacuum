@@ -366,9 +366,11 @@ async def test_address_checked_only_for_rs485_address():
 def test_connect_callback_properties():
     driver = AgilentDriver(None)
 
-    def on_connect() -> None: ...
+    def on_connect() -> None:
+        pass
 
-    def on_disconnect() -> None: ...
+    def on_disconnect() -> None:
+        pass
 
     driver.on_connect = on_connect
     driver.on_disconnect = on_disconnect
