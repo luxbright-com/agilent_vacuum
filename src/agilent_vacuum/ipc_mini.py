@@ -4,9 +4,17 @@ Interface to Agilent IPCMini Ion Pump Controller
 
 import asyncio
 import logging
+import math
 from enum import IntEnum, IntFlag
 
-from .communication import AgilentDriver, Command, DataType, PressureUnit, SerialClient
+from .communication import (
+    AgilentDriver,
+    Command,
+    DataType,
+    PressureUnit,
+    SerialClient,
+    pressure_unit,
+)
 from .exceptions import ComError, WinDisabled
 
 logger = logging.getLogger("vacuum")
@@ -258,15 +266,16 @@ class IpcMiniDriver(AgilentDriver):
     async def read_pressure(self) -> float:
         """
         Read pressure value (in configured unit)
-        :return: pressure value
+        :return: pressure value, NaN if the controller has the reading disabled
+        :raises ComError: if communication with the controller fails
+        :raises ValueError: if the pressure value is not a number
         """
         try:
             response = await self.send_request(PRESSURE_CH1_CMD)
-            return float(response)
-        except EOFError:
-            logger.warning("Read pressure failed. EOFError")
         except WinDisabled:
             logger.warning("Read pressure failed. WinDisabled")
+            return math.nan
+        return float(response)
 
     async def get_autostart(self) -> bool:
         """
@@ -336,7 +345,7 @@ class IpcMiniDriver(AgilentDriver):
         :raises WinDisabled if the window specified is Read Only or is temporarily disabled.
         """
         response = await self.send_request(UNIT_PRESSURE_CMD)
-        return PRESSURE_UNITS[int(response)]
+        return pressure_unit(PRESSURE_UNITS, int(response))
 
     async def set_pressure_unit(self, unit: PressureUnit) -> None:
         """

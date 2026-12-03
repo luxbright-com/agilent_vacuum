@@ -2,6 +2,7 @@ import asyncio
 import logging
 import typing
 from abc import abstractmethod
+from collections.abc import Sequence
 from dataclasses import dataclass
 from enum import Enum, IntEnum
 
@@ -18,6 +19,23 @@ from .exceptions import (
 )
 
 logger = logging.getLogger("vacuum")
+
+try:
+    from termios import error as TermiosError
+except ImportError:  # not available on Windows
+    SERIAL_ERRORS: tuple[type[Exception], ...] = (serial.SerialException, OSError)
+else:
+    # pyserial lets termios.error through, e.g. from reset_input_buffer on a lost port
+    SERIAL_ERRORS = (serial.SerialException, OSError, TermiosError)
+
+STX = b"\x02"
+ETX = b"\x03"
+CHECKSUM_LEN = 2
+HEX_DIGITS = b"0123456789ABCDEFabcdef"
+# <STX><ADDR><RESULT>, the shortest reply before ETX
+RESULT_REPLY_LEN = 3
+# <STX><ADDR><WIN><RW>, the shortest data reply before ETX
+DATA_REPLY_MIN_LEN = 6
 
 
 class PressureUnit(Enum):
@@ -57,17 +75,28 @@ class Response:
     write: bool = False
     win: int | None = None
 
-    def __float__(self):
-        return float(self.data)
+    def _require_data(self) -> bytes:
+        """
+        Return the data of a data reply.
 
-    def __int__(self):
-        return int(self.data)
+        :return: response data
+        :raises ValueError: if the response has no data (ACK/NACK reply)
+        """
+        if self.data is None:
+            raise ValueError("Response has no data")
+        return self.data
 
-    def __str__(self):
+    def __float__(self) -> float:
+        return float(self._require_data())
+
+    def __int__(self) -> int:
+        return int(self._require_data())
+
+    def __str__(self) -> str:
         return str(self.data)
 
-    def __bool__(self):
-        result = int(self.data)
+    def __bool__(self) -> bool:
+        result = int(self._require_data())
         if result == 1:
             return True
         elif result == 0:
@@ -199,30 +228,61 @@ class SerialClient:
         self.lock = asyncio.Lock()  # restrict to one reply request at a time
         logger.info(f"Serial port {com_port}")
 
-    def open(self): ...
+    def open(self) -> None:
+        """
+        Open the serial port again if it is closed.
+
+        :raises ComError: if the port cannot be opened
+        """
+        if self.serial.is_open:
+            return
+        try:
+            self.serial.open()
+        except SERIAL_ERRORS as e:
+            raise ComError(f"Could not open serial port {self.port}. {e}") from e
+        logger.info(f"Serial port {self.port} opened again")
 
     async def send(self, out_buff: bytes) -> bytes:
         """
-        Send request and wait for reply
-        :param out_buff: 8 bit ascii encoded message string including STX, ETC and checksum
+        Send request and wait for reply.
+
+        Opens the port again if an earlier error closed it.
+        Reads until ETX and then the 2 checksum bytes that follow it.
+        On timeout the incomplete reply is returned as it is.
+
+        :param out_buff: 8 bit ascii encoded message string including STX, ETX and checksum
         :return: response message. 8-bit ascii encoding including STX, ETX and checksum
+        :raises ComError: if the serial port fails. The port is then closed, and the
+            next call opens it again.
         """
         async with self.lock:
+            self.open()
             try:
                 self.serial.reset_input_buffer()
                 await self.serial.write_async(out_buff)
-                in_buff = await self.serial.read_until_async(expected=b"/x03")
+                in_buff = await self.serial.read_until_async(expected=ETX)
+                if in_buff.endswith(ETX):
+                    in_buff += await self.serial.read_async(CHECKSUM_LEN)
                 return in_buff
-            except serial.serialutil.SerialException as e:
-                raise ComError(f"Serial exception in send. {e}")
+            except SERIAL_ERRORS as e:
+                self.close()
+                raise ComError(f"Serial exception in send. {e}") from e
 
     def close(self) -> None:
         """
-        Close Client
+        Close the serial port. Safe to call more than once.
+
         :return: None
         """
-        if hasattr(self, "serial"):
-            self.serial.close()
+        port = getattr(self, "serial", None)
+        if port is None or not port.is_open:
+            return
+        try:
+            port.close()
+        except SERIAL_ERRORS as e:
+            logger.warning(f"Could not close serial port {self.port}. {e}")
+            # pyserial stops before clearing is_open, so open() would never retry
+            port.is_open = False
 
     def __del__(self):
         self.close()
@@ -232,6 +292,11 @@ class AgilentDriver:
     """
     Base class for Agilent drivers
     """
+
+    #: Extra attempts for a read request that got a garbled, incomplete or mismatched reply
+    read_retries: int = 1
+    #: Seconds to wait before a retry, so that a late reply has passed
+    retry_delay: float = 0.1
 
     def __init__(self, client: SerialClient | None, addr: int = 0, **kwargs):
         """
@@ -253,7 +318,7 @@ class AgilentDriver:
 
     @property
     def on_connect(self) -> list:
-        return self.on_connect
+        return self._on_connect
 
     @on_connect.setter
     def on_connect(self, cb: callable):
@@ -264,7 +329,7 @@ class AgilentDriver:
 
     @property
     def on_disconnect(self) -> list:
-        return self.on_connect
+        return self._on_disconnect
 
     @on_disconnect.setter
     def on_disconnect(self, cb: callable):
@@ -278,26 +343,42 @@ class AgilentDriver:
         """
         Parse response message string to extract address and data attributes
         :param buff: response message string including STX, ETX and checksum
-        :return: address : int, data: str
-        :raises NACK if command result was negative
-        :raises UnknownWindow if hhe window specified in the command is not a valid window.
-        :raises DataTypeError if the datatype does not match window requirement
-        :raises OutOfRange if the value expressed during a write command is not within the range value for the window.
-        :raises WinDisabled if the window specified is Read Only or is temporarily disabled.
+        :return: parsed response
+        :raises EOFError: if the response is empty or has no ETX (incomplete)
+        :raises ComError: if the response is garbled or has a wrong checksum
+        :raises NACK: if command result was negative
+        :raises UnknownWindow: if the window specified in the command is not a valid window.
+        :raises DataTypeError: if the datatype does not match window requirement
+        :raises OutOfRange: if the value expressed during a write command is not within the range value for the window.
+        :raises WinDisabled: if the window specified is Read Only or is temporarily disabled.
         """
-        if buff is None or len(buff) < 3:
+        if not buff:
             raise EOFError("Buff is empty")
-        end_pos = buff.find(b"\x03")
+        end_pos = buff.find(ETX)
         if end_pos == -1:
             raise EOFError("Missing ETX, response message is not complete.")
+        if not buff.startswith(STX):
+            raise ComError(f"Response does not start with STX. {buff!r}")
+        checksum = buff[end_pos + 1 : end_pos + 1 + CHECKSUM_LEN]
+        if (
+            len(checksum) != CHECKSUM_LEN
+            or any(char not in HEX_DIGITS for char in checksum)
+            or not validate_checksum(buff[: end_pos + 1 + CHECKSUM_LEN])
+        ):
+            raise ComError(f"Response checksum is wrong. {buff!r}")
+
         message = buff[0:end_pos]
+        if len(message) < RESULT_REPLY_LEN:
+            raise ComError(f"Response is too short. {buff!r}")
         addr = message[1] - 0x80
 
-        if len(message) == 3:
+        if len(message) == RESULT_REPLY_LEN:
             # ACK / NACK / ERROR
-            response = Response(
-                addr=addr, write=True, result_code=ResultCode(message[2])
-            )
+            try:
+                result_code = ResultCode(message[2])
+            except ValueError:
+                raise ComError(f"Unknown result code in response. {buff!r}")
+            response = Response(addr=addr, write=True, result_code=result_code)
             # test response codes and raise corresponding exceptions
             if response.result_code is ResultCode.NACK:
                 raise NACK
@@ -309,14 +390,20 @@ class AgilentDriver:
                 raise OutOfRange
             if response.result_code is ResultCode.WIN_DISABLED:
                 raise WinDisabled
+            return response
 
-        else:
-            # arbitrary length data
-            write = message[5] == 1
-            response = Response(
-                addr=addr, win=int(message[2:5]), write=write, data=message[6:]
-            )
-        return response
+        # arbitrary length data: <STX><ADDR><WIN><RW><DATA>
+        if len(message) < DATA_REPLY_MIN_LEN:
+            raise ComError(f"Response is too short. {buff!r}")
+        win = message[2:5]
+        if not win.isdigit():
+            raise ComError(f"Response window is not numeric. {buff!r}")
+        write_flag = message[5]
+        if write_flag not in b"01":
+            raise ComError(f"Response read/write flag is not 0 or 1. {buff!r}")
+        return Response(
+            addr=addr, win=int(win), write=write_flag == ord("1"), data=message[6:]
+        )
 
     @abstractmethod
     async def read_pressure(self) -> float:
@@ -343,24 +430,72 @@ class AgilentDriver:
     ) -> Response:
         """
         Send request to the controller and return a parsed response instance.
+
+        A read request that gets a garbled, incomplete or mismatched reply is sent
+        again up to :attr:`read_retries` times. Write requests are never repeated.
+
         :param command: Command instance
         :param data: data to send
         :param write: read/write command
         :param force: force a send command when self.is_connected is False
-        :raise ComError if communication with Pump Controller fails.
+        :raises ComError: if communication with Pump Controller fails.
         :return: A parsed response encoded as a Response instance
         """
-        if self.is_connected or force:
-            try:
-                in_buff = await self.client.send(
-                    command.encode(data=data, addr=self.addr, write=write)
-                )
-                # logger.debug(f"response_str {in_buff}")
-                return self.parse_response(in_buff)
-            except EOFError as e:
-                raise ComError(f"Failed to execute command. {e}")
-        else:
+        if not (self.is_connected or force):
             raise ComError("Pump controller is not connected.")
+
+        out_buff = command.encode(data=data, addr=self.addr, write=write)
+        attempts = 1 if write else 1 + self.read_retries
+        for attempt in range(1, attempts + 1):
+            try:
+                response = self.parse_response(await self.client.send(out_buff))
+                self.check_response(command, response, write)
+                return response
+            except (EOFError, ComError) as e:
+                if attempt == attempts:
+                    raise ComError(f"Failed to execute command. {e}") from e
+                logger.warning(
+                    f"Request for window {command.win} failed, retrying. {e}"
+                )
+                await asyncio.sleep(self.retry_delay)
+
+    def check_response(self, command: Command, response: Response, write: bool) -> None:
+        """
+        Check that a reply belongs to the request.
+
+        A data reply must have the window of the command. The address is checked
+        only for RS485 (addr != 0); on RS232 the controller answers with its own address.
+        A short ACK reply has no window and is accepted for write requests only.
+
+        :param command: the command that was sent
+        :param response: the parsed reply
+        :param write: True if the request was a write
+        :raises ComError: if the reply does not belong to the request
+        """
+        if response.win is None:
+            if not write:
+                raise ComError(
+                    f"Got {response.result_code!r} to read of window {command.win}"
+                )
+            return
+        if response.win != command.win:
+            raise ComError(f"Reply window {response.win} does not match {command.win}")
+        if self.addr != 0 and response.addr != self.addr:
+            raise ComError(f"Reply address {response.addr} does not match {self.addr}")
+
+
+def pressure_unit(units: Sequence[PressureUnit], index: int) -> PressureUnit:
+    """
+    Look up the pressure unit for a device's unit index.
+
+    :param units: the device's pressure units in index order
+    :param index: unit index read from the device
+    :return: pressure unit
+    :raises ValueError: if the index is not a known unit
+    """
+    if not 0 <= index < len(units):
+        raise ValueError(f"Unknown pressure unit index {index}")
+    return units[index]
 
 
 def calc_checksum(message: bytes) -> int:

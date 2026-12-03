@@ -8,7 +8,7 @@ exclude-newer-span = "P14D"
 
 [[package]]
 name = "agilent-vacuum"
-version = "0.1.4"
+version = "0.1.5"
 source = { editable = "." }
 dependencies = [
     { name = "aioserial" },
