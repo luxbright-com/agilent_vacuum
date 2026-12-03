@@ -19,6 +19,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - `Response.write` was always `False`.
 - Reading `AgilentDriver.on_connect` recursed forever, and `on_disconnect` returned the
   connect callbacks.
+- After a serial port error the port stayed broken until restart. `SerialClient.send()` now
+  closes the port on an error and opens it again on the next request. `SerialClient.open()`
+  reopens a closed port, and `close()` is safe to call more than once.
+  `termios.error` from pyserial is also turned into `ComError`.
+- `get_pressure_unit()` raised `IndexError` for an unknown unit index (and read `-1` as the
+  last unit). It now raises `ValueError`.
+- Converting a `Response` without data (an ACK reply) to float, int or bool raised
+  `TypeError`. It now raises `ValueError`.
+- `IpcMiniDriver.read_pressure()` returned `None` when the window was disabled. It now
+  returns NaN.
 
 ### Added
 - A read request that gets a garbled, incomplete or mismatched reply is sent once more

@@ -2,6 +2,7 @@ import asyncio
 import logging
 import typing
 from abc import abstractmethod
+from collections.abc import Sequence
 from dataclasses import dataclass
 from enum import Enum, IntEnum
 
@@ -18,6 +19,14 @@ from .exceptions import (
 )
 
 logger = logging.getLogger("vacuum")
+
+try:
+    from termios import error as TermiosError
+except ImportError:  # not available on Windows
+    SERIAL_ERRORS: tuple[type[Exception], ...] = (serial.SerialException, OSError)
+else:
+    # pyserial lets termios.error through, e.g. from reset_input_buffer on a lost port
+    SERIAL_ERRORS = (serial.SerialException, OSError, TermiosError)
 
 STX = b"\x02"
 ETX = b"\x03"
@@ -66,17 +75,28 @@ class Response:
     write: bool = False
     win: int | None = None
 
-    def __float__(self):
-        return float(self.data)
+    def _require_data(self) -> bytes:
+        """
+        Return the data of a data reply.
 
-    def __int__(self):
-        return int(self.data)
+        :return: response data
+        :raises ValueError: if the response has no data (ACK/NACK reply)
+        """
+        if self.data is None:
+            raise ValueError("Response has no data")
+        return self.data
 
-    def __str__(self):
+    def __float__(self) -> float:
+        return float(self._require_data())
+
+    def __int__(self) -> int:
+        return int(self._require_data())
+
+    def __str__(self) -> str:
         return str(self.data)
 
-    def __bool__(self):
-        result = int(self.data)
+    def __bool__(self) -> bool:
+        result = int(self._require_data())
         if result == 1:
             return True
         elif result == 0:
@@ -208,20 +228,35 @@ class SerialClient:
         self.lock = asyncio.Lock()  # restrict to one reply request at a time
         logger.info(f"Serial port {com_port}")
 
-    def open(self): ...
+    def open(self) -> None:
+        """
+        Open the serial port again if it is closed.
+
+        :raises ComError: if the port cannot be opened
+        """
+        if self.serial.is_open:
+            return
+        try:
+            self.serial.open()
+        except SERIAL_ERRORS as e:
+            raise ComError(f"Could not open serial port {self.port}. {e}") from e
+        logger.info(f"Serial port {self.port} opened again")
 
     async def send(self, out_buff: bytes) -> bytes:
         """
         Send request and wait for reply.
 
+        Opens the port again if an earlier error closed it.
         Reads until ETX and then the 2 checksum bytes that follow it.
         On timeout the incomplete reply is returned as it is.
 
         :param out_buff: 8 bit ascii encoded message string including STX, ETX and checksum
         :return: response message. 8-bit ascii encoding including STX, ETX and checksum
-        :raises ComError: if the serial port fails
+        :raises ComError: if the serial port fails. The port is then closed, and the
+            next call opens it again.
         """
         async with self.lock:
+            self.open()
             try:
                 self.serial.reset_input_buffer()
                 await self.serial.write_async(out_buff)
@@ -229,16 +264,25 @@ class SerialClient:
                 if in_buff.endswith(ETX):
                     in_buff += await self.serial.read_async(CHECKSUM_LEN)
                 return in_buff
-            except serial.serialutil.SerialException as e:
-                raise ComError(f"Serial exception in send. {e}")
+            except SERIAL_ERRORS as e:
+                self.close()
+                raise ComError(f"Serial exception in send. {e}") from e
 
     def close(self) -> None:
         """
-        Close Client
+        Close the serial port. Safe to call more than once.
+
         :return: None
         """
-        if hasattr(self, "serial"):
-            self.serial.close()
+        port = getattr(self, "serial", None)
+        if port is None or not port.is_open:
+            return
+        try:
+            port.close()
+        except SERIAL_ERRORS as e:
+            logger.warning(f"Could not close serial port {self.port}. {e}")
+            # pyserial stops before clearing is_open, so open() would never retry
+            port.is_open = False
 
     def __del__(self):
         self.close()
@@ -410,7 +454,9 @@ class AgilentDriver:
             except (EOFError, ComError) as e:
                 if attempt == attempts:
                     raise ComError(f"Failed to execute command. {e}") from e
-                logger.warning(f"Bad reply to window {command.win}, retrying. {e}")
+                logger.warning(
+                    f"Request for window {command.win} failed, retrying. {e}"
+                )
                 await asyncio.sleep(self.retry_delay)
 
     def check_response(self, command: Command, response: Response, write: bool) -> None:
@@ -436,6 +482,20 @@ class AgilentDriver:
             raise ComError(f"Reply window {response.win} does not match {command.win}")
         if self.addr != 0 and response.addr != self.addr:
             raise ComError(f"Reply address {response.addr} does not match {self.addr}")
+
+
+def pressure_unit(units: Sequence[PressureUnit], index: int) -> PressureUnit:
+    """
+    Look up the pressure unit for a device's unit index.
+
+    :param units: the device's pressure units in index order
+    :param index: unit index read from the device
+    :return: pressure unit
+    :raises ValueError: if the index is not a known unit
+    """
+    if not 0 <= index < len(units):
+        raise ValueError(f"Unknown pressure unit index {index}")
+    return units[index]
 
 
 def calc_checksum(message: bytes) -> int:

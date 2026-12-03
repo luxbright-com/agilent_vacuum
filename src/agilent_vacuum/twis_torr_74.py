@@ -7,7 +7,14 @@ import logging
 from enum import IntEnum, IntFlag
 from typing import NamedTuple
 
-from .communication import AgilentDriver, Command, DataType, PressureUnit, SerialClient
+from .communication import (
+    AgilentDriver,
+    Command,
+    DataType,
+    PressureUnit,
+    SerialClient,
+    pressure_unit,
+)
 from .exceptions import ComError, UnknownWindow, WinDisabled
 
 logger = logging.getLogger(__name__)
@@ -525,7 +532,7 @@ class TwisTorr74Driver(AgilentDriver):
         """
         response = await self.send_request(PRESSURE_UNIT_CMD)
         logger.debug(f"Pressure unit data {response.data}")
-        return PRESSURE_UNITS[int(response.data)]
+        return pressure_unit(PRESSURE_UNITS, int(response))
 
     async def set_pressure_unit(self, unit: PressureUnit) -> None:
         """

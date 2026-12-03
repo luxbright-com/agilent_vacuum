@@ -1,11 +1,18 @@
 import logging
+import math
+import termios
 
 import pytest
+import serial
 
+import agilent_vacuum.ipc_mini as ipc
+import agilent_vacuum.twis_torr_74 as tw
 from agilent_vacuum import (
     AgilentDriver,
     Command,
     DataType,
+    IpcMiniDriver,
+    Response,
     ResultCode,
     SerialClient,
     TwisTorr74Driver,
@@ -156,14 +163,38 @@ class FakeSerial:
     """
 
     reply = b""
+    #: number of writes that fail with SerialException
+    fail_writes = 0
+    #: number of opens that fail with SerialException
+    fail_opens = 0
+    #: fd is gone: reset raises termios.error and close fails like pyserial does
+    bad_fd = False
 
     def __init__(self, **kwargs):
         self.read_until_expected: bytes | None = None
         self.pending = b""
+        self.is_open = True
+        self.open_count = 0
 
-    def reset_input_buffer(self) -> None: ...
+    def open(self) -> None:
+        if self.is_open:
+            raise serial.SerialException("Port is already open.")
+        if FakeSerial.fail_opens:
+            FakeSerial.fail_opens -= 1
+            raise serial.SerialException("No such device")
+        self.is_open = True
+        self.open_count += 1
+
+    def reset_input_buffer(self) -> None:
+        if not self.is_open:
+            raise serial.PortNotOpenError()
+        if FakeSerial.bad_fd:
+            raise termios.error(9, "Bad file descriptor")
 
     async def write_async(self, data: bytes) -> int:
+        if FakeSerial.fail_writes:
+            FakeSerial.fail_writes -= 1
+            raise serial.SerialException("write failed: device disconnected")
         self.pending = self.reply
         return len(data)
 
@@ -181,7 +212,11 @@ class FakeSerial:
         data, self.pending = self.pending[:size], self.pending[size:]
         return data
 
-    def close(self) -> None: ...
+    def close(self) -> None:
+        if FakeSerial.bad_fd:
+            FakeSerial.bad_fd = False
+            raise OSError(9, "Bad file descriptor")  # pyserial leaves is_open True
+        self.is_open = False
 
 
 class FakeClient:
@@ -208,6 +243,9 @@ def make_driver(*replies: bytes, addr: int = 0) -> AgilentDriver:
 @pytest.fixture
 def fake_serial(monkeypatch):
     monkeypatch.setattr("agilent_vacuum.communication.aioserial.AioSerial", FakeSerial)
+    monkeypatch.setattr(FakeSerial, "fail_writes", 0)
+    monkeypatch.setattr(FakeSerial, "fail_opens", 0)
+    monkeypatch.setattr(FakeSerial, "bad_fd", False)
     return FakeSerial
 
 
@@ -336,3 +374,100 @@ def test_connect_callback_properties():
     driver.on_disconnect = on_disconnect
     assert driver.on_connect == [on_connect]
     assert driver.on_disconnect == [on_disconnect]
+
+
+async def test_send_reopens_port_after_serial_error(fake_serial):
+    fake_serial.reply = PRESSURE_REPLY
+    fake_serial.fail_writes = 1
+    client = SerialClient("fake")
+    with pytest.raises(ComError):
+        await client.send(PRESSURE_CMD.encode())
+    assert client.serial.is_open is False
+
+    assert await client.send(PRESSURE_CMD.encode()) == PRESSURE_REPLY
+    assert client.serial.is_open is True
+    assert client.serial.open_count == 1
+
+
+async def test_send_raises_com_error_when_port_cannot_reopen(fake_serial):
+    fake_serial.reply = PRESSURE_REPLY
+    client = SerialClient("fake")
+    client.close()
+    fake_serial.fail_opens = 1
+    with pytest.raises(ComError):
+        await client.send(PRESSURE_CMD.encode())
+    assert await client.send(PRESSURE_CMD.encode()) == PRESSURE_REPLY
+
+
+def test_open_and_close_are_safe_to_repeat(fake_serial):
+    client = SerialClient("fake")
+    client.open()
+    assert client.serial.open_count == 0
+    client.close()
+    client.close()
+    client.open()
+    client.open()
+    assert client.serial.open_count == 1
+
+
+async def test_read_retry_recovers_from_serial_error(fake_serial):
+    fake_serial.reply = PRESSURE_REPLY
+    fake_serial.fail_writes = 1
+    driver = AgilentDriver(SerialClient("fake"))
+    driver.is_connected = True
+    driver.retry_delay = 0.0
+    assert (await driver.send_request(PRESSURE_CMD)).win == 224
+
+
+@pytest.mark.parametrize("convert", [float, int, bool])
+def test_response_without_data_gives_value_error(convert):
+    with pytest.raises(ValueError):
+        convert(Response(addr=0, result_code=ResultCode.ACK))
+
+
+def data_reply(command: Command, data: bytes) -> bytes:
+    return reply(b"\x81" + f"{command.win:03}0".encode() + data)
+
+
+@pytest.mark.parametrize(
+    ("driver_class", "command", "units"),
+    [
+        (TwisTorr74Driver, tw.PRESSURE_UNIT_CMD, tw.PRESSURE_UNITS),
+        (IpcMiniDriver, ipc.UNIT_PRESSURE_CMD, ipc.PRESSURE_UNITS),
+    ],
+)
+async def test_get_pressure_unit(driver_class, command, units):
+    for index, unit in enumerate(units):
+        driver = driver_class(FakeClient(data_reply(command, f"{index:06}".encode())))
+        driver.is_connected = True
+        assert await driver.get_pressure_unit() is unit
+
+    for value in (b"000003", b"-00001"):
+        driver = driver_class(FakeClient(data_reply(command, value)))
+        driver.is_connected = True
+        with pytest.raises(ValueError):
+            await driver.get_pressure_unit()
+
+
+async def test_ipc_mini_read_pressure():
+    driver = IpcMiniDriver(FakeClient(data_reply(ipc.PRESSURE_CH1_CMD, b"5.0E-09")))
+    driver.is_connected = True
+    assert await driver.read_pressure() == pytest.approx(5.0e-9)
+
+
+async def test_ipc_mini_read_pressure_win_disabled_gives_nan():
+    driver = IpcMiniDriver(FakeClient(reply(b"\x80\x35")))
+    driver.is_connected = True
+    assert math.isnan(await driver.read_pressure())
+
+
+async def test_send_recovers_from_bad_file_descriptor(fake_serial):
+    fake_serial.reply = PRESSURE_REPLY
+    client = SerialClient("fake")
+    fake_serial.bad_fd = True
+    with pytest.raises(ComError):
+        await client.send(PRESSURE_CMD.encode())
+    assert client.serial.is_open is False
+
+    assert await client.send(PRESSURE_CMD.encode()) == PRESSURE_REPLY
+    assert client.serial.open_count == 1
